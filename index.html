@@ -367,27 +367,31 @@
       <div class="glow-card p-6 rounded-2xl flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div>
           <h2 class="text-lg font-bold text-white">En revisión de DIRCA</h2>
-          <p class="text-xs text-slate-400 mt-1 max-w-3xl">Cada DIRCA nuevo se cruza solo con Carga Picking y Costos. Los que tienen todos sus datos quedan listos para tu OK; los que no, muestran qué les falta. Solo pasan al Historial cuando das el OK. Pasados 45 días desde el picking se marca RECHAZAR, pero la decisión es tuya.</p>
+          <p class="text-xs text-slate-400 mt-1 max-w-3xl">Cada DIRCA nuevo se cruza solo con Carga Picking y Costos. Los que tienen todos sus datos quedan listos para tu OK; los que no, muestran qué les falta. Si la bodega reporta un faltante mayor a lo enviado en picking, van a Rechazados por cantidad. Solo pasan al Historial cuando das el OK. Pasados 45 días desde el picking se marca RECHAZAR, pero la decisión es tuya.</p>
         </div>
         <div class="flex items-center gap-3">
           <span id="rev-estado" class="text-[11px] text-slate-400"></span>
+          <button onclick="exportarRevisionExcel()" class="px-4 py-2 bg-emerald-600/90 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold">Descargar Excel</button>
           <button onclick="cargarRevision()" class="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold">Actualizar</button>
         </div>
       </div>
-      <div id="rev-resumen" class="grid grid-cols-3 gap-4"></div>
-      <div class="glow-card rounded-2xl overflow-hidden">
-        <div class="px-5 py-3 border-b border-slate-800 flex justify-between items-center gap-3"><h3 class="text-sm font-bold text-emerald-400 uppercase tracking-wider">Listos para revisar</h3>
-          <button onclick="exportarRevisionExcel()" class="px-4 py-2 bg-emerald-600/90 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold">Descargar Excel</button></div>
+      <div id="rev-resumen" class="grid grid-cols-2 md:grid-cols-4 gap-4"></div>
+      <div id="card-listos" class="glow-card rounded-2xl overflow-hidden">
+        <div class="px-5 py-3 border-b border-slate-800"><h3 class="text-sm font-bold text-emerald-400 uppercase tracking-wider">Listos para revisar</h3></div>
         <div id="rev-listos" class="overflow-x-auto"></div>
       </div>
-      <div class="glow-card rounded-2xl overflow-hidden">
+      <div id="card-rechazados" class="hidden glow-card rounded-2xl overflow-hidden">
+        <div class="px-5 py-3 border-b border-slate-800"><h3 class="text-sm font-bold text-rose-400 uppercase tracking-wider">Rechazados por cantidad</h3><p class="text-[11px] text-slate-400 mt-0.5">La cantidad que reporta la bodega es mayor a la que se envió en picking. Puedes darles el OK igual o descartarlos.</p></div>
+        <div id="rev-rechazados" class="overflow-x-auto"></div>
+      </div>
+      <div id="card-incompletos" class="hidden glow-card rounded-2xl overflow-hidden">
         <div class="px-5 py-3 border-b border-slate-800"><h3 class="text-sm font-bold text-amber-400 uppercase tracking-wider">Incompletos: les falta algo</h3></div>
         <div id="rev-incompletos" class="overflow-x-auto"></div>
       </div>
-      <details class="glow-card rounded-2xl">
-        <summary class="px-5 py-3 text-xs font-bold text-slate-400 cursor-pointer">Descartados (<span id="rev-n-desc">0</span>)</summary>
-        <div id="rev-descartados" class="px-5 pb-4"></div>
-      </details>
+      <div id="card-descartados" class="hidden glow-card rounded-2xl overflow-hidden">
+        <div class="px-5 py-3 border-b border-slate-800"><h3 class="text-sm font-bold text-slate-400 uppercase tracking-wider">Descartados</h3></div>
+        <div id="rev-descartados" class="px-5 py-4"></div>
+      </div>
     </section>
 
     <section id="section-historial" class="tab-content hidden space-y-6">
@@ -1310,17 +1314,18 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
     }
 
 // ================= EN REVISIÓN =================
-    let REV = { listos: [], incompletos: [], descartados: [] };
+    let REV = { listos: [], incompletos: [], rechazados: [], descartados: [], vista: 'listos' };
     const _rn = x => String(x == null ? '' : x).trim().toUpperCase();
     const _rc = x => _rn(x).replace(/^0+(?=.)/, '');
     const _hoyLocal = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
     async function _traerTodo(armar) {
-      const out = []; let desde = 0;
+      const out = []; let desde = 0, conOrden = true;
       for (;;) {
-        const { data, error } = await armar(desde, desde + 999);
-        if (error) throw error;
-        out.push(...(data || []));
-        if (!data || data.length < 1000) break;
+        let r = await armar(desde, desde + 999, conOrden);
+        if (r.error && conOrden) { conOrden = false; r = await armar(desde, desde + 999, false); }
+        if (r.error) throw r.error;
+        out.push(...(r.data || []));
+        if (!r.data || r.data.length < 1000) break;
         desde += 1000;
       }
       return out;
@@ -1340,7 +1345,7 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
       const est = document.getElementById('rev-estado');
       est.textContent = 'Revisando DIRCA pendientes...';
       try {
-        const dircas = await _traerTodo((a, b) => supabaseClient.from('bd_dirca').select('*').order('id').range(a, b));
+        const dircas = await _traerTodo((a, b, o) => { let q = supabaseClient.from('bd_dirca').select('*'); if (o) q = q.order('id'); return q.range(a, b); });
         const ids = dircas.map(d => d.nro_dirca).filter(Boolean);
         const yaReg = new Set();
         for (let i = 0; i < ids.length; i += 100) {
@@ -1360,7 +1365,7 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
         for (let i = 0; i < cargas.length; i += 40) {
           const ch = cargas.slice(i, i + 40);
           for (const col of ['nro_carga', 'nro_lpn']) {
-            const rs = await _traerTodo((a, b) => supabaseClient.from('bd_carga_picking').select('*').in(col, ch).order('id').range(a, b));
+            const rs = await _traerTodo((a, b, o) => { let q = supabaseClient.from('bd_carga_picking').select('*').in(col, ch); if (o) q = q.order('id'); return q.range(a, b); });
             rs.forEach(r => filas.set(r.id != null ? r.id : claveFilaPicking(r), r));
           }
         }
@@ -1380,7 +1385,7 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
           (data || []).forEach(c => costos.set(_rc(c.codigo), c));
         }
 
-        const listos = [], inc = [];
+        const listos = [], inc = [], rech = [];
         pend.forEach(d => {
           const falta = [];
           const carga = String(d.nro_carga || '').trim();
@@ -1389,16 +1394,23 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
           if (!(Math.abs(parseFloat(d.cantidad_diferencia)) > 0)) falta.push('DIRCA sin cantidad');
           if (!d.tipo_diferencia) falta.push('DIRCA sin tipo de diferencia');
           const cands = [...(porClave.get(_rn(carga)) || [])].filter(r => _rc(r.codigo) === _rc(d.codigo));
+          const env = c => parseFloat(c.cantidad_enviada);
           if (!cands.length) falta.push('Picking no cargado para este código y carga');
           else if (cands.every(r => !r.fecha_picking)) falta.push('Picking sin fecha');
+          else if (cands.every(c => isNaN(env(c)))) falta.push('Picking sin cantidad enviada');
           const costo = costos.get(_rc(d.codigo));
           const unit = parseFloat(costo && costo.costo_unitario || 0);
           if (!(unit > 0)) falta.push('Sin costo en BD Costos');
-          const conFecha = cands.findIndex(r => r.fecha_picking);
-          const it = { d, cands, unit, desc: (cands[0] && cands[0].descripcion) || (costo && costo.descripcion) || '', sel: conFecha >= 0 ? conFecha : 0, falta, err: '' };
-          (falta.length ? inc : listos).push(it);
+          const esFalt = String(d.tipo_diferencia || '').toLowerCase().includes('faltante');
+          const dif = Math.abs(parseFloat(d.cantidad_diferencia) || 0);
+          const maxEnv = Math.max(-1, ...cands.map(c => isNaN(env(c)) ? -1 : env(c)));
+          const noCuadra = !falta.length && esFalt && dif > maxEnv;
+          const okC = c => c.fecha_picking && (!esFalt || env(c) >= dif);
+          let sel = cands.findIndex(okC); if (sel < 0) sel = cands.findIndex(c => c.fecha_picking); if (sel < 0) sel = 0;
+          const it = { d, cands, unit, desc: (cands[0] && cands[0].descripcion) || (costo && costo.descripcion) || '', sel, falta, err: '', esFalt, dif };
+          (falta.length ? inc : noCuadra ? rech : listos).push(it);
         });
-        REV = { listos, incompletos: inc, descartados: desc };
+        REV = { listos, incompletos: inc, rechazados: rech, descartados: desc, vista: REV.vista || 'listos' };
         est.textContent = 'Actualizado ' + new Date().toLocaleTimeString();
       } catch (e) {
         console.error(e);
@@ -1407,33 +1419,39 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
       renderRevision();
     }
 
+    function revEnv(it) { const e = parseFloat(it.cands[it.sel] && it.cands[it.sel].cantidad_enviada); return isNaN(e) ? null : e; }
+    function revCuadra(it) { const e = revEnv(it); return !it.esFalt || (e != null && e >= it.dif); }
+    function revVista(v) { REV.vista = v; renderRevision(); }
+
     function renderRevision() {
-      const L = REV.listos, I = REV.incompletos, D = REV.descartados;
-      const tile = (t, n, c) => `<div class="glow-card rounded-2xl px-4 py-3"><div class="text-[11px] text-slate-400">${t}</div><div class="text-2xl font-black ${c}">${n}</div></div>`;
-      document.getElementById('rev-resumen').innerHTML = tile('Listos para revisar', L.length, 'text-emerald-400') + tile('Incompletos', I.length, 'text-amber-400') + tile('Descartados', D.length, 'text-slate-400');
+      const L = REV.listos, I = REV.incompletos, R = REV.rechazados, D = REV.descartados, v = REV.vista || 'listos';
+      const tile = (k, t, n, c) => `<button onclick="revVista('${k}')" class="glow-card rounded-2xl px-4 py-3 text-left transition ${v === k ? 'ring-2 ring-violet-500' : 'opacity-75 hover:opacity-100'}"><div class="text-[11px] text-slate-400">${t}</div><div class="text-2xl font-black ${c}">${n}</div></button>`;
+      document.getElementById('rev-resumen').innerHTML = tile('listos', 'Listos para revisar', L.length, 'text-emerald-400') + tile('rechazados', 'Rechazados por cantidad', R.length, 'text-rose-400') + tile('incompletos', 'Incompletos', I.length, 'text-amber-400') + tile('descartados', 'Descartados', D.length, 'text-slate-400');
+      ['listos', 'rechazados', 'incompletos', 'descartados'].forEach(k => document.getElementById('card-' + k).classList.toggle('hidden', k !== v));
       const bd = document.getElementById('rev-badge');
       bd.textContent = L.length; bd.classList.toggle('hidden', !L.length);
-      document.getElementById('rev-n-desc').textContent = D.length;
       const head = c => `<thead class="bg-slate-900/90 text-slate-400 uppercase font-bold text-[10px] tracking-wider border-b border-slate-800"><tr>${c.map(x => `<th class="p-2">${x}</th>`).join('')}</tr></thead>`;
-      const sel = 'bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-100';
+      const sel = 'bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-100 max-w-[190px]';
       const btnDesc = (lista, i) => `<button onclick="revDescartar('${lista}', ${i})" class="px-3 py-1.5 rounded-lg border border-slate-700 text-slate-400 hover:text-rose-400 hover:border-rose-400 text-[11px] font-bold">Descartar</button>`;
 
-      document.getElementById('rev-listos').innerHTML = !L.length ? '<p class="p-6 text-xs text-slate-500 italic text-center">No hay DIRCA completos esperando revisión.</p>' :
-        `<table class="w-full text-left text-xs">${head(['DIRCA', 'Producto', 'Carga', 'Picking', 'Diferencia', 'Días', 'Error picking', 'Acción'])}<tbody>` + L.map((it, i) => {
-          const p = it.cands[it.sel] || {}, dias = revDias(it), rech = dias > 45, cant = revCant(it);
+      const tablaRev = (arr, lista) => !arr.length ? `<p class="p-6 text-xs text-slate-500 italic text-center">${lista === 'listos' ? 'No hay DIRCA completos esperando revisión.' : 'Ningún DIRCA rechazado por cantidad.'}</p>` :
+        `<table class="w-full text-left text-xs">${head(['DIRCA', 'Producto', 'Carga', 'Picking', 'Diferencia', 'Días', 'Error picking', 'Acción'])}<tbody>` + arr.map((it, i) => {
+          const p = it.cands[it.sel] || {}, dias = revDias(it), rech = dias > 45, cant = revCant(it), env = revEnv(it);
           return `<tr class="border-b border-slate-800 align-top">
             <td class="p-2 whitespace-nowrap font-mono font-bold text-slate-100">${escH(it.d.nro_dirca)}</td>
             <td class="p-2"><div class="font-mono font-bold text-slate-100">${escH(it.d.codigo)}</div><div class="text-[11px] text-slate-400">${escH(it.desc)}</div></td>
             <td class="p-2 font-mono text-slate-300">${escH(it.d.nro_carga)}</td>
             <td class="p-2 text-[11px] text-slate-300 space-y-1">
-              ${it.cands.length > 1 ? `<select onchange="revElegir(${i}, this.value)" class="${sel} max-w-[190px]">${it.cands.map((r, j) => `<option value="${j}" ${j === it.sel ? 'selected' : ''}>${escH(r.nro_lpn || 's/LPN')} · ${escH(r.fecha_picking || 's/fecha')} · ${escH(r.usuario_picking || '')}</option>`).join('')}</select>` : ''}
+              ${it.cands.length > 1 ? `<select onchange="revElegir('${lista}', ${i}, this.value)" class="${sel}">${it.cands.map((r, j) => `<option value="${j}" ${j === it.sel ? 'selected' : ''}>${escH(r.nro_lpn || 's/LPN')} · ${escH(r.fecha_picking || 's/fecha')} · ${escH(r.usuario_picking || '')} · env ${escH(r.cantidad_enviada)}</option>`).join('')}</select>` : ''}
               <div>LPN <b>${escH(p.nro_lpn || '—')}</b> · ${escH(p.ubicacion_picking || '—')}</div>
               <div>${escH(p.usuario_picking || '—')} · ${escH(String(p.fecha_picking || '—').substring(0, 10))}</div></td>
-            <td class="p-2"><div>${escH(it.d.tipo_diferencia)}: <b>${cant}</b></div><div class="text-[11px] text-slate-400">Costo total ${(Math.abs(cant) * it.unit).toFixed(2)}</div></td>
+            <td class="p-2"><div>${escH(it.d.tipo_diferencia)}: <b>${cant}</b></div><div class="text-[11px] text-slate-400">Enviado <b>${env == null ? '—' : env}</b> · Costo total ${(Math.abs(cant) * it.unit).toFixed(2)}</div>${revCuadra(it) ? '' : `<div class="text-[11px] text-rose-400 font-semibold">⚠ No cuadra: reporta ${it.dif}, se envió ${env == null ? '—' : env}</div>`}</td>
             <td class="p-2"><span class="px-2.5 py-1 rounded-lg text-[11px] font-bold border whitespace-nowrap ${rech ? 'bg-rose-500/20 text-rose-400 border-rose-500/40' : 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40'}">${rech ? 'RECHAZAR' : 'ACEPTAR'} (${dias} días)</span></td>
-            <td class="p-2"><select onchange="REV.listos[${i}].err=this.value" class="${sel} max-w-[190px]"><option value="">Elegir…</option><option value="SI" ${it.err === 'SI' ? 'selected' : ''}>SI</option><option value="NO" ${it.err === 'NO' ? 'selected' : ''}>NO</option></select></td>
-            <td class="p-2"><div class="flex flex-col gap-1.5 w-28"><button onclick="revAprobar(${i}, this)" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold">OK → Historial</button>${btnDesc('listos', i)}</div></td></tr>`;
+            <td class="p-2"><select onchange="REV['${lista}'][${i}].err=this.value" class="${sel}"><option value="">Elegir…</option><option value="SI" ${it.err === 'SI' ? 'selected' : ''}>SI</option><option value="NO" ${it.err === 'NO' ? 'selected' : ''}>NO</option></select></td>
+            <td class="p-2"><div class="flex flex-col gap-1.5 w-28"><button onclick="revAprobar('${lista}', ${i}, this)" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold">${lista === 'listos' ? 'OK → Historial' : 'OK igual → Historial'}</button>${btnDesc(lista, i)}</div></td></tr>`;
         }).join('') + '</tbody></table>';
+      document.getElementById('rev-listos').innerHTML = tablaRev(L, 'listos');
+      document.getElementById('rev-rechazados').innerHTML = tablaRev(R, 'rechazados');
 
       document.getElementById('rev-incompletos').innerHTML = !I.length ? '<p class="p-6 text-xs text-slate-500 italic text-center">Nada pendiente por completar.</p>' :
         `<table class="w-full text-left text-xs">${head(['DIRCA', 'Código', 'Carga', 'Qué falta', 'Acción'])}<tbody>` + I.map((it, i) => `<tr class="border-b border-slate-800 align-top">
@@ -1448,25 +1466,27 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
     }
 
     function exportarRevisionExcel() {
-      if (!REV.listos.length && !REV.incompletos.length) return alert('No hay DIRCA en revisión para exportar.');
+      if (!REV.listos.length && !REV.rechazados.length && !REV.incompletos.length) return alert('No hay DIRCA en revisión para exportar.');
       const wb = XLSX.utils.book_new();
-      const listos = REV.listos.map(it => {
-        const p = it.cands[it.sel] || {}, dias = revDias(it), cant = revCant(it);
+      const fila = it => {
+        const p = it.cands[it.sel] || {}, dias = revDias(it), cant = revCant(it), env = revEnv(it);
         return {
           'DIRCA': it.d.nro_dirca, 'Código': it.d.codigo, 'Descripción': it.desc, 'Carga': it.d.nro_carga,
           'Nro LPN': p.nro_lpn || '', 'Ubicación picking': p.ubicacion_picking || '', 'Usuario picking': p.usuario_picking || '',
           'Fecha picking': p.fecha_picking ? String(p.fecha_picking).substring(0, 10) : '', 'Bodega': p.bodega || '',
-          'Cantidad enviada': parseFloat(p.cantidad_enviada || 0), 'Tipo diferencia': it.d.tipo_diferencia, 'Cantidad diferencia': cant,
+          'Cantidad enviada': env == null ? '' : env, 'Tipo diferencia': it.d.tipo_diferencia, 'Cantidad diferencia': cant,
+          'Cuadra con picking': revCuadra(it) ? 'SI' : 'NO',
           'Costo unitario': +it.unit.toFixed(2), 'Costo total': +(Math.abs(cant) * it.unit).toFixed(2),
           'Días desde picking': dias, 'Resultado 45 días': dias > 45 ? 'RECHAZAR' : 'ACEPTAR',
           'Pickings encontrados': it.cands.length, 'Error picking': it.err || '', 'Verificado (OK/NO)': ''
         };
+      };
+      const anchos = [14, 16, 38, 18, 22, 18, 14, 13, 10, 10, 16, 12, 10, 10, 10, 10, 14, 10, 12, 16].map(w => ({ wch: w }));
+      [['Listos para revisar', REV.listos], ['Rechazados por cantidad', REV.rechazados]].forEach(([nombre, arr]) => {
+        if (!arr.length) return;
+        const ws = XLSX.utils.json_to_sheet(arr.map(fila)); ws['!cols'] = anchos;
+        XLSX.utils.book_append_sheet(wb, ws, nombre);
       });
-      if (listos.length) {
-        const ws = XLSX.utils.json_to_sheet(listos);
-        ws['!cols'] = [14, 16, 38, 18, 22, 18, 14, 13, 10, 10, 16, 12, 10, 10, 10, 14, 10, 12, 16].map(w => ({ wch: w }));
-        XLSX.utils.book_append_sheet(wb, ws, 'Listos para revisar');
-      }
       if (REV.incompletos.length) {
         const ws2 = XLSX.utils.json_to_sheet(REV.incompletos.map(it => ({ 'DIRCA': it.d.nro_dirca, 'Código': it.d.codigo, 'Carga': it.d.nro_carga, 'Qué falta': it.falta.join('; ') })));
         ws2['!cols'] = [14, 16, 18, 70].map(w => ({ wch: w }));
@@ -1474,7 +1494,8 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
       }
       XLSX.writeFile(wb, `Revision_ERI_SantaCruz_${_hoyLocal()}.xlsx`);
     }
-    function revElegir(i, j) { REV.listos[i].sel = +j; renderRevision(); }
+
+    function revElegir(lista, i, j) { REV[lista][i].sel = +j; renderRevision(); }
     function revAPlanilla(i) {
       const it = REV.incompletos[i];
       tabSwitch('registro');
@@ -1483,10 +1504,11 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
       autoCompletarFormulario();
     }
 
-    async function revAprobar(i, btn) {
-      const it = REV.listos[i], p = it.cands[it.sel] || {};
+    async function revAprobar(lista, i, btn) {
+      const it = REV[lista][i], p = it.cands[it.sel] || {};
       if (!it.err) return alert('Indica si es error de picking (SI / NO) antes de dar el OK.');
-      const dias = revDias(it), cant = revCant(it);
+      const dias = revDias(it), cant = revCant(it), env = revEnv(it);
+      if (!revCuadra(it) && !confirm(`La cantidad no cuadra: la bodega reporta ${it.dif} y en picking se envió ${env == null ? '—' : env}.\n\n¿Das el OK para pasarlo al Historial de todos modos?`)) return;
       if (dias > 45 && !confirm(`Este DIRCA tiene ${dias} días desde el picking (más de 45) y figura como RECHAZAR.\n\n¿Das el OK para pasarlo al Historial de todos modos?`)) return;
       btn.disabled = true;
       const { data: dup } = await supabaseClient.from('registros_eri').select('id').eq('nro_dirca', it.d.nro_dirca).limit(1);
@@ -1503,7 +1525,7 @@ Se guardaron ${totalFilas} registros nuevos de forma acumulativa.${omitidas ? `\
       };
       const { error } = await supabaseClient.from('registros_eri').insert([reg]);
       if (error) { btn.disabled = false; return alert('No se pudo guardar: ' + error.message); }
-      REV.listos.splice(i, 1);
+      REV[lista].splice(i, 1);
       renderRevision();
     }
 
